@@ -1,10 +1,8 @@
 /**
- * Multi-Data Proxy Server - Production Ready
+ * Multi-Asset Data Proxy Server
  * 
- * A stateless passthrough proxy that fetches financial data from Dukascopy.
- * Supports: NAS100 (default), GOLD (XAU/USD), SILVER (XAG/USD).
- * 
- * NO DATA IS STORED OR CACHED - each request fetches fresh data.
+ * A stateless passthrough proxy that fetches NAS100 and Gold data from Dukascopy.
+ * Supports path-based routing for different instruments.
  */
 
 const express = require('express');
@@ -14,122 +12,60 @@ const { getRealTimeRates } = require('dukascopy-node');
 const app = express();
 const PORT = process.env.PORT || 3456;
 
-// ── Memory & stability safeguards ──────────────────────────────────────────
-const MAX_TICK_LIMIT = 15000;
-const MAX_FOOTPRINT_CANDLES = 50;
-const MAX_CANDLE_LIMIT = 300;
-const REQUEST_TIMEOUT_MS = 30000;
+app.use(cors());
 
-let activeRequests = 0;
-const MAX_CONCURRENT = 4;
-
-function logMemory(label) {
-    const mem = process.memoryUsage();
-    console.log(`[MEM:${label}] RSS=${(mem.rss / 1024 / 1024).toFixed(1)}MB | Heap=${(mem.heapUsed / 1024 / 1024).toFixed(1)}/${(mem.heapTotal / 1024 / 1024).toFixed(1)}MB`);
-}
-
-// ── Instrument Mapping ─────────────────────────────────────────────────────
-const INSTRUMENT_MAP = {
-    'nas100': 'usatechidxusd',
-    'nas': 'usatechidxusd',
-    'gold': 'xauusd',
-    'xau': 'xauusd',
-    'silver': 'xagusd',
-    'xag': 'xagusd'
-};
-
-const PRECISION_MAP = {
-    'usatechidxusd': 1,
-    'xauusd': 1,
-    'xagusd': 3
-};
-
-const DEFAULT_INSTRUMENT = 'usatechidxusd';
-
-function getInstrument(req) {
-    // Check path parameter first, then query parameter
-    const requested = (req.params.asset || req.query.instrument || 'nas100').toLowerCase();
-    return INSTRUMENT_MAP[requested] || DEFAULT_INSTRUMENT;
-}
-
-// ── Standard Setup ─────────────────────────────────────────────────────────
-const DEFAULT_ORIGINS = ['https://liquidvol.com', 'https://www.liquidvol.com'];
-const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
-    ? [...DEFAULT_ORIGINS, ...process.env.ALLOWED_ORIGINS.split(',').map(o => o.trim())]
-    : null;
-
-app.use(cors({
-    origin: (origin, callback) => {
-        if (!origin) return callback(null, true);
-        if (ALLOWED_ORIGINS) {
-            if (ALLOWED_ORIGINS.includes(origin) || ALLOWED_ORIGINS.includes('*')) {
-                return callback(null, true);
-            }
-            return callback(new Error('Not allowed by CORS'));
-        }
-        return callback(null, true);
-    },
-    credentials: true
-}));
-
+// Request logging
 app.use((req, res, next) => {
     const timestamp = new Date().toISOString();
-    const inst = req.params.asset || req.query.instrument || 'default';
-    console.log(`[${timestamp}] ${req.method} ${req.path} - Requested: ${inst} - Origin: ${req.headers.origin || 'none'}`);
-    next();
-});
-
-// ── Concurrency gate middleware ────────────────────────────────────────────
-app.use((req, res, next) => {
-    // Check if it's a data endpoint
-    const isDataEndpoint = req.path.includes('/candles') || req.path.includes('/ticks');
-
-    if (isDataEndpoint) {
-        if (activeRequests >= MAX_CONCURRENT) {
-            return res.status(503).json({ error: 'Server busy – try again in a few seconds' });
-        }
-        activeRequests++;
-        res.on('finish', () => { activeRequests--; });
-    }
+    console.log(`[${timestamp}] ${req.method} ${req.path}`);
     next();
 });
 
 // Timeframe mapping
 const TIMEFRAME_MAP = {
-    '1m': 'm1', '5m': 'm5', '15m': 'm15', '30m': 'm30', '1h': 'h1', '4h': 'h4', '1d': 'd1',
+    '1m': 'm1',
+    '5m': 'm5',
+    '15m': 'm15',
+    '30m': 'm30',
+    '1h': 'h1',
+    '4h': 'h4',
+    '1d': 'd1',
 };
 
 const TIMEFRAME_MS_MAP = {
-    '1m': 60000, '5m': 300000, '15m': 900000, '30m': 1800000, '1h': 3600000, '4h': 14400000, '1d': 86400000,
+    '1m': 60 * 1000,
+    '5m': 5 * 60 * 1000,
+    '15m': 15 * 60 * 1000,
+    '30m': 30 * 60 * 1000,
+    '1h': 60 * 60 * 1000,
+    '4h': 4 * 60 * 60 * 1000,
+    '1d': 24 * 60 * 60 * 1000,
 };
 
-function fetchWithTimeout(fetchFn, timeoutMs = REQUEST_TIMEOUT_MS) {
-    return Promise.race([
-        fetchFn(),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Request timed out')), timeoutMs))
-    ]);
-}
+// Instrument mapping
+const INSTRUMENT_MAP = {
+    'nas100': 'usatechidxusd',
+    'gold': 'xauusd'
+};
 
 /**
- * Common handler for candles
+ * Unified Handler for Candles
  */
-const handleCandles = async (req, res) => {
+async function handleCandles(req, res, instrumentKey) {
     try {
-        const instrument = getInstrument(req);
+        const instrument = INSTRUMENT_MAP[instrumentKey] || 'usatechidxusd';
         const timeframe = req.query.timeframe || '1m';
-        const limit = Math.min(parseInt(req.query.limit) || 30, MAX_CANDLE_LIMIT);
+        const limit = Math.min(parseInt(req.query.limit) || 30, 500);
         const mappedTimeframe = TIMEFRAME_MAP[timeframe] || 'm1';
 
-        console.log(`[PROXY] Fetching ${limit} candles for ${instrument} (${timeframe})...`);
+        console.log(`[${instrumentKey.toUpperCase()}] Fetching ${limit} candles for ${timeframe}...`);
 
-        const data = await fetchWithTimeout(() =>
-            getRealTimeRates({
-                instrument: instrument,
-                timeframe: mappedTimeframe,
-                format: 'json',
-                last: limit
-            })
-        );
+        const data = await getRealTimeRates({
+            instrument: instrument,
+            timeframe: mappedTimeframe,
+            format: 'json',
+            last: limit
+        });
 
         const candles = data.map(c => ({
             time: c.timestamp,
@@ -142,47 +78,42 @@ const handleCandles = async (req, res) => {
 
         res.json(candles);
     } catch (error) {
-        console.error('[PROXY] Error:', error.message);
+        console.error(`[${instrumentKey}] Error fetching candles:`, error.message);
         res.status(500).json({ error: error.message });
     }
-};
+}
 
 /**
- * Common handler for footprint
+ * Unified Handler for Footprint
  */
-const handleFootprint = async (req, res) => {
+async function handleFootprint(req, res, instrumentKey) {
     try {
-        const instrument = getInstrument(req);
+        const instrument = INSTRUMENT_MAP[instrumentKey] || 'usatechidxusd';
         const timeframe = req.query.timeframe || '1m';
-        const limit = Math.min(parseInt(req.query.limit) || 20, MAX_FOOTPRINT_CANDLES);
+        const limit = Math.min(parseInt(req.query.limit) || 20, 100);
         const mappedTimeframe = TIMEFRAME_MAP[timeframe] || 'm1';
-        const bucketMs = TIMEFRAME_MS_MAP[timeframe] || 60000;
-        const precision = PRECISION_MAP[instrument] || 1;
+        const bucketMs = TIMEFRAME_MS_MAP[timeframe] || (60 * 1000);
 
-        console.log(`[PROXY] Fetching footprint for ${instrument} (${limit} candles)...`);
+        console.log(`[${instrumentKey.toUpperCase()}] Fetching ${limit} footprint candles for ${timeframe}...`);
 
-        const candleData = await fetchWithTimeout(() =>
-            getRealTimeRates({
-                instrument: instrument,
-                timeframe: mappedTimeframe,
-                format: 'json',
-                last: limit
-            })
-        );
+        const candleData = await getRealTimeRates({
+            instrument: instrument,
+            timeframe: mappedTimeframe,
+            format: 'json',
+            last: limit
+        });
 
         if (!candleData || candleData.length === 0) return res.json([]);
 
-        const ticksPerCandle = (bucketMs / 60000) * 300;
-        const tickLimit = Math.min(limit * ticksPerCandle, MAX_TICK_LIMIT);
+        const ticksPerCandle = (bucketMs / (60 * 1000)) * 300;
+        const tickLimit = Math.min(limit * ticksPerCandle, 50000);
 
-        const tickData = await fetchWithTimeout(() =>
-            getRealTimeRates({
-                instrument: instrument,
-                timeframe: 'tick',
-                format: 'json',
-                last: tickLimit
-            })
-        );
+        const tickData = await getRealTimeRates({
+            instrument: instrument,
+            timeframe: 'tick',
+            format: 'json',
+            last: tickLimit
+        });
 
         const footprintMap = new Map();
         candleData.forEach(c => {
@@ -190,6 +121,8 @@ const handleFootprint = async (req, res) => {
         });
 
         let prevTick = null;
+        let momentum = 0;
+        let velocityBuffer = [];
 
         for (const tick of tickData) {
             const candleBucket = Math.floor(tick.timestamp / bucketMs) * bucketMs;
@@ -197,34 +130,47 @@ const handleFootprint = async (req, res) => {
             if (!footprint) continue;
 
             const midPrice = (tick.bidPrice + tick.askPrice) / 2;
-            const priceKey = midPrice.toFixed(precision);
+            const priceKey = midPrice.toFixed(1);
 
             if (!footprint.volumeProfile[priceKey]) {
                 footprint.volumeProfile[priceKey] = { buy: 0, sell: 0 };
             }
 
             const level = footprint.volumeProfile[priceKey];
-            const bidLiq = tick.bidVolume || 1;
-            const askLiq = tick.askVolume || 1;
-            const totalLiq = bidLiq + askLiq;
-            const liqRatio = bidLiq / totalLiq;
 
             if (prevTick) {
                 const prevMid = (prevTick.bidPrice + prevTick.askPrice) / 2;
                 const priceChange = midPrice - prevMid;
+                const timeDelta = tick.timestamp - prevTick.timestamp;
 
-                if (priceChange > 0.0001) {
-                    level.buy += Math.ceil((1 - liqRatio) * 5);
-                    footprint.delta += 1;
-                } else if (priceChange < -0.0001) {
-                    level.sell += Math.ceil(liqRatio * 5);
-                    footprint.delta -= 1;
+                const velocity = timeDelta > 0 ? Math.abs(priceChange) / (timeDelta / 1000) : 0;
+                velocityBuffer.push(velocity);
+                if (velocityBuffer.length > 10) velocityBuffer.shift();
+                const avgVelocity = velocityBuffer.reduce((a, b) => a + b, 0) / velocityBuffer.length;
+                const velocityMult = velocity > avgVelocity * 1.5 ? 2.5 : (velocity > avgVelocity ? 1.5 : 1);
+
+                if (priceChange > 0) momentum = Math.min(5, momentum > 0 ? momentum + 1 : 1);
+                else if (priceChange < 0) momentum = Math.max(-5, momentum < 0 ? momentum - 1 : -1);
+                const momentumMult = 1 + Math.abs(momentum) * 0.4;
+
+                const bidLiquidity = tick.bidVolume || 1;
+                const askLiquidity = tick.askVolume || 1;
+                const liqRatio = bidLiquidity / (bidLiquidity + askLiquidity);
+
+                if (priceChange > 0.05) {
+                    const weight = Math.ceil(velocityMult * momentumMult * (1 + (1 - liqRatio) * 2));
+                    level.buy += weight;
+                    footprint.delta += weight;
+                } else if (priceChange < -0.05) {
+                    const weight = Math.ceil(velocityMult * momentumMult * (1 + liqRatio * 2));
+                    level.sell += weight;
+                    footprint.delta -= weight;
                 }
             }
             prevTick = tick;
         }
 
-        const response = candleData.map(c => {
+        const candles = candleData.map(c => {
             const fp = footprintMap.get(c.timestamp) || { volumeProfile: {}, delta: 0 };
             return {
                 time: c.timestamp,
@@ -234,72 +180,67 @@ const handleFootprint = async (req, res) => {
                 close: c.close,
                 volume: c.volume || 0,
                 volumeProfile: fp.volumeProfile,
-                delta: Math.round(fp.delta)
+                delta: Math.round(fp.delta),
             };
         });
 
-        res.json(response);
+        res.json(candles);
     } catch (error) {
-        console.error('[PROXY-FP] Error:', error.message);
+        console.error(`[${instrumentKey}] Error fetching footprint:`, error.message);
         res.status(500).json({ error: error.message });
     }
-};
+}
 
 /**
- * Common handler for ticks
+ * Unified Handler for Ticks
  */
-const handleTicks = async (req, res) => {
+async function handleTicks(req, res, instrumentKey) {
     try {
-        const instrument = getInstrument(req);
+        const instrument = INSTRUMENT_MAP[instrumentKey] || 'usatechidxusd';
         const count = Math.min(parseInt(req.query.count) || 20, 100);
 
-        const data = await fetchWithTimeout(() =>
-            getRealTimeRates({
-                instrument: instrument,
-                timeframe: 'tick',
-                format: 'json',
-                last: count
-            })
-        );
+        const data = await getRealTimeRates({
+            instrument: instrument,
+            timeframe: 'tick',
+            format: 'json',
+            last: count
+        });
 
-        res.json(data.map(t => ({
+        const ticks = data.map(t => ({
             timestamp: t.timestamp,
             bidPrice: t.bidPrice,
             askPrice: t.askPrice,
             bidVolume: t.bidVolume || 0,
             askVolume: t.askVolume || 0,
-        })));
+        }));
+
+        res.json(ticks);
     } catch (error) {
+        console.error(`[${instrumentKey}] Error fetching ticks:`, error.message);
         res.status(500).json({ error: error.message });
     }
-};
+}
 
-// Endpoints (Slash-based routing)
-app.get('/candles', handleCandles);
-app.get('/:asset/candles', handleCandles);
+// Routes for NAS100
+app.get('/nas100/candles', (req, res) => handleCandles(req, res, 'nas100'));
+app.get('/nas100/candles-footprint', (req, res) => handleFootprint(req, res, 'nas100'));
+app.get('/nas100/ticks', (req, res) => handleTicks(req, res, 'nas100'));
 
-app.get('/candles-footprint', handleFootprint);
-app.get('/:asset/candles-footprint', handleFootprint);
+// Routes for GOLD
+app.get('/gold/candles', (req, res) => handleCandles(req, res, 'gold'));
+app.get('/gold/candles-footprint', (req, res) => handleFootprint(req, res, 'gold'));
+app.get('/gold/ticks', (req, res) => handleTicks(req, res, 'gold'));
 
-app.get('/ticks', handleTicks);
-app.get('/:asset/ticks', handleTicks);
-
-app.get('/health', (req, res) => {
-    const mem = process.memoryUsage();
-    res.json({
-        status: 'ok',
-        uptime: Math.round(process.uptime()),
-        memory: `${(mem.rss / 1024 / 1024).toFixed(1)}MB`,
-        activeRequests,
-        supported: Object.keys(INSTRUMENT_MAP)
-    });
-});
+// Legacy routes (default to NAS100)
+app.get('/candles', (req, res) => handleCandles(req, res, 'nas100'));
+app.get('/candles-footprint', (req, res) => handleFootprint(req, res, 'nas100'));
+app.get('/ticks', (req, res) => handleTicks(req, res, 'nas100'));
 
 app.listen(PORT, () => {
     console.log(`\n========================================`);
-    console.log(`  Combined Data Proxy - Port ${PORT}`);
+    console.log(`  Multi-Asset Data Proxy - Online`);
     console.log(`========================================`);
-    console.log(`  Supported: NAS100, GOLD (xau), SILVER (xag)`);
-    console.log(`  Path Routing Example: /gold/candles`);
+    console.log(`  Port: ${PORT}`);
+    console.log(`  Instruments: ${Object.keys(INSTRUMENT_MAP).join(', ')}`);
     console.log(`========================================\n`);
 });
