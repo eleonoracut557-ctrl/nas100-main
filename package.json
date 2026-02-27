@@ -1,0 +1,24 @@
+{
+	"name": "nas100-proxy",
+	"version": "1.0.0",
+	"description": "NAS100 Data Proxy - Stateless passthrough for Dukascopy data",
+	"main": "nas100-server.js",
+	"scripts": {
+		"start": "node nas100-server.js",
+		"dev": "node nas100-server.js"
+	},
+	"engines": {
+		"node": ">=18.0.0"
+	},
+	"dependencies": {
+		"cors": "^2.8.5",
+		"express": "^4.18.2",
+		"dukascopy-node": "^1.46.3"
+	},
+	"keywords": [
+		"nas100",
+		"proxy",
+		"dukascopy"
+	],
+	"license": "MIT"
+}

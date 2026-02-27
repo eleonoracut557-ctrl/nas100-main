@@ -1,0 +1,6 @@
+# NAS100 Proxy - Ignore files for deployment
+node_modules/
+*.log
+.DS_Store
+debug-data.js
+test/
