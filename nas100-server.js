@@ -38,10 +38,17 @@ const INSTRUMENT_MAP = {
     'xag': 'xagusd'
 };
 
+const PRECISION_MAP = {
+    'usatechidxusd': 1,
+    'xauusd': 1,
+    'xagusd': 3
+};
+
 const DEFAULT_INSTRUMENT = 'usatechidxusd';
 
 function getInstrument(req) {
-    const requested = (req.query.instrument || 'nas100').toLowerCase();
+    // Check path parameter first, then query parameter
+    const requested = (req.params.asset || req.query.instrument || 'nas100').toLowerCase();
     return INSTRUMENT_MAP[requested] || DEFAULT_INSTRUMENT;
 }
 
@@ -67,14 +74,17 @@ app.use(cors({
 
 app.use((req, res, next) => {
     const timestamp = new Date().toISOString();
-    console.log(`[${timestamp}] ${req.method} ${req.path} - Instrument: ${req.query.instrument || 'default'} - Origin: ${req.headers.origin || 'none'}`);
+    const inst = req.params.asset || req.query.instrument || 'default';
+    console.log(`[${timestamp}] ${req.method} ${req.path} - Requested: ${inst} - Origin: ${req.headers.origin || 'none'}`);
     next();
 });
 
 // ── Concurrency gate middleware ────────────────────────────────────────────
 app.use((req, res, next) => {
-    // Only apply gate to data endpoints
-    if (['/candles', '/candles-footprint', '/ticks'].includes(req.path)) {
+    // Check if it's a data endpoint
+    const isDataEndpoint = req.path.includes('/candles') || req.path.includes('/ticks');
+
+    if (isDataEndpoint) {
         if (activeRequests >= MAX_CONCURRENT) {
             return res.status(503).json({ error: 'Server busy – try again in a few seconds' });
         }
@@ -101,9 +111,9 @@ function fetchWithTimeout(fetchFn, timeoutMs = REQUEST_TIMEOUT_MS) {
 }
 
 /**
- * GET /candles - Historical candles
+ * Common handler for candles
  */
-app.get('/candles', async (req, res) => {
+const handleCandles = async (req, res) => {
     try {
         const instrument = getInstrument(req);
         const timeframe = req.query.timeframe || '1m';
@@ -135,18 +145,19 @@ app.get('/candles', async (req, res) => {
         console.error('[PROXY] Error:', error.message);
         res.status(500).json({ error: error.message });
     }
-});
+};
 
 /**
- * GET /candles-footprint - Candles with footprint data
+ * Common handler for footprint
  */
-app.get('/candles-footprint', async (req, res) => {
+const handleFootprint = async (req, res) => {
     try {
         const instrument = getInstrument(req);
         const timeframe = req.query.timeframe || '1m';
         const limit = Math.min(parseInt(req.query.limit) || 20, MAX_FOOTPRINT_CANDLES);
         const mappedTimeframe = TIMEFRAME_MAP[timeframe] || 'm1';
         const bucketMs = TIMEFRAME_MS_MAP[timeframe] || 60000;
+        const precision = PRECISION_MAP[instrument] || 1;
 
         console.log(`[PROXY] Fetching footprint for ${instrument} (${limit} candles)...`);
 
@@ -179,8 +190,6 @@ app.get('/candles-footprint', async (req, res) => {
         });
 
         let prevTick = null;
-        let momentum = 0;
-        let velocityBuffer = [];
 
         for (const tick of tickData) {
             const candleBucket = Math.floor(tick.timestamp / bucketMs) * bucketMs;
@@ -188,7 +197,7 @@ app.get('/candles-footprint', async (req, res) => {
             if (!footprint) continue;
 
             const midPrice = (tick.bidPrice + tick.askPrice) / 2;
-            const priceKey = midPrice.toFixed(instrument === 'xauusd' ? 1 : 1); // Gold often needs .1 or .5
+            const priceKey = midPrice.toFixed(precision);
 
             if (!footprint.volumeProfile[priceKey]) {
                 footprint.volumeProfile[priceKey] = { buy: 0, sell: 0 };
@@ -197,16 +206,17 @@ app.get('/candles-footprint', async (req, res) => {
             const level = footprint.volumeProfile[priceKey];
             const bidLiq = tick.bidVolume || 1;
             const askLiq = tick.askVolume || 1;
-            const liqRatio = bidLiq / (bidLiq + askLiq);
+            const totalLiq = bidLiq + askLiq;
+            const liqRatio = bidLiq / totalLiq;
 
             if (prevTick) {
                 const prevMid = (prevTick.bidPrice + prevTick.askPrice) / 2;
                 const priceChange = midPrice - prevMid;
 
-                if (priceChange > 0) {
+                if (priceChange > 0.0001) {
                     level.buy += Math.ceil((1 - liqRatio) * 5);
                     footprint.delta += 1;
-                } else if (priceChange < 0) {
+                } else if (priceChange < -0.0001) {
                     level.sell += Math.ceil(liqRatio * 5);
                     footprint.delta -= 1;
                 }
@@ -217,8 +227,12 @@ app.get('/candles-footprint', async (req, res) => {
         const response = candleData.map(c => {
             const fp = footprintMap.get(c.timestamp) || { volumeProfile: {}, delta: 0 };
             return {
-                ...c,
                 time: c.timestamp,
+                open: c.open,
+                high: c.high,
+                low: c.low,
+                close: c.close,
+                volume: c.volume || 0,
                 volumeProfile: fp.volumeProfile,
                 delta: Math.round(fp.delta)
             };
@@ -229,12 +243,12 @@ app.get('/candles-footprint', async (req, res) => {
         console.error('[PROXY-FP] Error:', error.message);
         res.status(500).json({ error: error.message });
     }
-});
+};
 
 /**
- * GET /ticks - Live ticks
+ * Common handler for ticks
  */
-app.get('/ticks', async (req, res) => {
+const handleTicks = async (req, res) => {
     try {
         const instrument = getInstrument(req);
         const count = Math.min(parseInt(req.query.count) || 20, 100);
@@ -258,7 +272,17 @@ app.get('/ticks', async (req, res) => {
     } catch (error) {
         res.status(500).json({ error: error.message });
     }
-});
+};
+
+// Endpoints (Slash-based routing)
+app.get('/candles', handleCandles);
+app.get('/:asset/candles', handleCandles);
+
+app.get('/candles-footprint', handleFootprint);
+app.get('/:asset/candles-footprint', handleFootprint);
+
+app.get('/ticks', handleTicks);
+app.get('/:asset/ticks', handleTicks);
 
 app.get('/health', (req, res) => {
     const mem = process.memoryUsage();
@@ -275,8 +299,7 @@ app.listen(PORT, () => {
     console.log(`\n========================================`);
     console.log(`  Combined Data Proxy - Port ${PORT}`);
     console.log(`========================================`);
-    console.log(`  Supported: NAS100, GOLD, SILVER`);
-    console.log(`  Usage: /candles?instrument=gold`);
+    console.log(`  Supported: NAS100, GOLD (xau), SILVER (xag)`);
+    console.log(`  Path Routing Example: /gold/candles`);
     console.log(`========================================\n`);
 });
-
